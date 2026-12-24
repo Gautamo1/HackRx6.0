@@ -1,0 +1,25 @@
+# Core runtime + test environment verified in Phase 2 remediation
+# (Python 3.11, Windows; linux CI uses the same pins).
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+python-dotenv==1.2.4
+requests==2.34.2
+psycopg2-binary==2.9.13
+numpy==2.4.6
+faiss-cpu==1.16.1
+google-generativeai==0.8.6
+
+# Document parsers used by utils/parser.py (PDF / DOCX).
+# EML parsing uses only the standard library.
+pdfplumber==0.11.4
+mammoth==1.8.0
+
+# Optional: enables CrossEncoder reranking in utils/searcher.py.
+# Pulls in PyTorch and was NOT installed or verified in Phase 2; without it,
+# search results keep FAISS score order (see README).
+# sentence-transformers==3.3.1
+
+# Tests (see also requirements-dev.txt).
+pytest==9.2.0
+httpx==0.29.0

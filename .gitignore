@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+
+# Virtualenv
+venv/
+.venv/
+.env
+.env.*
+!.env.example
+
+# Jupyter
+.ipynb_checkpoints
+
+# OS Files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# FAISS Indexes and Chunks
+*.faiss
+*.jsonl
+
+# Runtime artifacts (downloaded documents and parsed-text cache)
+tmp/
+cache/
+data/
+
+# IDE
+.vscode/
+.idea/
+
+# PostgreSQL dump files
+*.sql
+
+# Railway generated local files
+railway.json
+
+# Pytest cache
+.pytest_cache/
