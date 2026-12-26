@@ -165,7 +165,7 @@ CREATE TABLE IF NOT EXISTS documents (
 - `doc_hash` is the SHA-256 of the downloaded file bytes.
 - `faiss_index` is produced by `faiss.serialize_index` and read by `faiss.deserialize_index`.
 - `metadata` is a JSON array of extracted text chunks in the same order as the vectors in the FAISS index.
-- New content is inserted with `ON CONFLICT DO NOTHING`; a cache hit keeps the stored row, so its original `source_url` remains even if the document was requested from a different URL.
+- On a cache miss, the route saves the new index and chunks by calling `save_faiss_index_and_metadata_to_db`, which upserts the row (`ON CONFLICT (doc_hash) DO UPDATE`). A cache hit returns from PostgreSQL without saving, so the previously stored `source_url` remains even if the document is requested from a new URL. (The lower-level `insert_document` helper uses `ON CONFLICT DO NOTHING` and is not the route used for ingestion.)
 
 ## API
 
