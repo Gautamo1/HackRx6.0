@@ -1,5 +1,4 @@
-# Core runtime + test environment verified in Phase 2 remediation
-# (Python 3.11, Windows; linux CI uses the same pins).
+# Core runtime + test dependencies (verified with Python 3.11; CI uses Python 3.11).
 fastapi==0.168.4
 uvicorn[standard]==0.58.0
 pydantic==2.14.4
@@ -16,7 +15,7 @@ pdfplumber==0.11.4
 mammoth==1.8.0
 
 # Optional: enables CrossEncoder reranking in utils/searcher.py.
-# Pulls in PyTorch and was NOT installed or verified in Phase 2; without it,
+# Pulls in PyTorch and is not covered by the default test run; without it,
 # search results keep FAISS score order (see README).
 # sentence-transformers==3.3.1
 

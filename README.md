@@ -1,97 +1,117 @@
-# 🔍 LLM-Powered Intelligent Query–Retrieval System
+# HackRx6.0 - LLM-Powered Document Q&A API
 
-A FastAPI service built for **HackRx 2025**: it downloads a user-supplied document (PDF, DOCX, or email), chunks and embeds it with Gemini embeddings, stores a FAISS index + chunk metadata in PostgreSQL, and answers questions using Gemini with the most relevant chunks as context.
+A FastAPI service built for **HackRx 2025** that ingests a document from a public URL, retrieves the passages relevant to a set of questions, and asks Gemini to answer from those passages. It accepts **PDF, DOCX and EML** files, builds a FAISS index over Gemini embeddings, and caches the serialized index and chunk metadata in PostgreSQL.
 
-> **Phase 2 remediation status**
-> - **179 tests pass** locally with PostgreSQL enabled (unit + API + real PostgreSQL/FAISS integration tests; external HTTP and Gemini calls are mocked or faked). Without `TEST_DATABASE_URL`, 173 pass and 6 PostgreSQL tests are skipped.
-> - **Live Gemini calls, live internet downloads, and the historical Railway deployment were NOT re-verified** (no API key, no live DB, no redeploy in the remediation environment).
-> - Security fixes replaced unsafe `pickle` BLOBs, hardened the SSRF-prone downloader, removed a 30-second blocking cooldown, and made auth/config handling safer. See [Security](#-security--privacy-notes).
-> - **Action required by the owner:** earlier git history still contains committed credentials. See [Credential history](#-credential-history-owner-action-required).
+> **Verification snapshot**
+> - **179 tests pass** locally on Python 3.11.9 with PostgreSQL 18: API, unit, and real PostgreSQL/FAISS integration tests. External HTTP and Gemini calls are mocked. Without `TEST_DATABASE_URL`, **173 pass and 6 PostgreSQL tests are skipped**.
+> - The GitHub Actions workflow passed on `main` with a PostgreSQL 16 service container.
+> - Live Gemini calls, real remote document downloads, PDF/DOCX extraction on real-world files, the optional CrossEncoder reranker, and a public deployment were **not** re-verified for this snapshot. See [Limitations](#limitations).
 
----
+## How it works
 
-## 🚀 Features (current implementation)
+```text
+Client
+  |  POST /hackrx/run  (Bearer token, document URL, 1-50 questions)
+  v
+FastAPI  -->  authentication  -->  per-token rate limit
+  |
+  v
+URL guard + downloader  -->  temporary file  -->  SHA-256 content hash
+  |
+  v
+PostgreSQL lookup by hash
+  |-- cache hit: load FAISS index + chunk metadata
+  |-- cache miss: parse PDF/DOCX/EML -> sentence chunks -> Gemini embeddings
+  |               -> FAISS IndexFlatL2 -> save index bytes + JSONB metadata
+  v
+For each question (concurrently)
+  question -> Gemini query embedding -> FAISS top-5 search
+           -> optional CrossEncoder rerank (top 3)
+           -> first 2 chunks inserted into the prompt -> Gemini answer
+  v
+{"answers": ["..."]}
+```
 
-- Downloads **PDF / DOCX / EML** documents from a URL with SSRF protections, redirect validation, size limits, and extension/content-type checks.
-- Parses documents (`pdfplumber`, `mammoth`, stdlib `email`) with SHA-256 content caching.
-- Splits text into overlapping sentence chunks (pure Python, no network/NLTK downloads).
-- Embeds chunks with Gemini (`models/embedding-001` by default) and builds a FAISS `IndexFlatL2`.
-- Persists the FAISS index as **FAISS-native bytes** (`faiss.serialize_index`) and chunk metadata as **JSONB** in PostgreSQL (no `pickle`).
-- Answers each question using the top chunks (optional CrossEncoder reranking; otherwise FAISS order) and Gemini (`gemini-2.5-flash` by default).
-- Requires **Bearer token authentication** (`API_TOKEN` env var) with constant-time comparison.
-- Per-token sliding-window rate limit returning **HTTP 429 + `Retry-After`** (no blocking sleeps).
+- **Indexing** happens once per distinct file content. The cache key is the SHA-256 hash of the downloaded bytes, not the URL.
+- **Retrieval** is exact L2 nearest-neighbour search in a FAISS `IndexFlatL2`. Invalid FAISS indices are discarded before chunks are selected.
+- **Generation** uses Gemini with the two highest-ranked chunks as context. The prompt asks for a short answer (at most 20 words) using only that context.
 
----
+## Features
 
-## 📦 Tech Stack
+- Downloads **PDF / DOCX / EML** documents from a URL with SSRF protections, per-hop redirect validation, size limits, and content-based type checks.
+- Extracts text with `pdfplumber` (PDF), `mammoth` (DOCX), and the standard library `email` package (EML), with a parsed-text cache keyed by SHA-256.
+- Splits text into sentence-aware chunks of roughly 250 words with a one-sentence overlap.
+- Embeds chunks concurrently with Gemini (`models/embedding-001` by default) and builds a FAISS `IndexFlatL2`.
+- Persists indexes as FAISS-native bytes and chunk metadata as JSONB in PostgreSQL; `pickle` is never used for stored data.
+- Answers 1-50 questions per request with Gemini (`gemini-2.5-flash` by default).
+- Requires a Bearer token and applies a per-token sliding-window rate limit returning HTTP 429 with `Retry-After`.
+
+## Tech stack
 
 | Component | Technology |
 |---|---|
-| API | FastAPI + Uvicorn |
-| Embeddings / LLM | Google Gemini (`google-generativeai`): embedding model `models/embedding-001`, answer model `gemini-2.5-flash` |
-| Vector store | FAISS (`faiss-cpu`) |
-| Storage | PostgreSQL (`psycopg2-binary`) |
-| Parsing | `pdfplumber` (PDF), `mammoth` (DOCX), stdlib `email` (EML) |
-| Optional reranker | `sentence-transformers` CrossEncoder (not installed/verified in Phase 2) |
+| API | FastAPI, Uvicorn, Pydantic |
+| Embeddings and LLM | `google-generativeai`: `models/embedding-001`, `gemini-2.5-flash` (both configurable) |
+| Vector search | FAISS (`faiss-cpu`), `IndexFlatL2` |
+| Persistence | PostgreSQL via `psycopg2-binary` (index `BYTEA`, metadata `JSONB`) |
+| Parsing | `pdfplumber`, `mammoth`, standard-library `email` |
+| Optional reranker | `sentence-transformers` CrossEncoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`), not installed by default |
+| Tests and CI | pytest, httpx, GitHub Actions with PostgreSQL 16 |
 
----
-
-## 🗂️ Project Structure
+## Project structure
 
 ```text
 .
-├── main.py                    # FastAPI app factory + startup DB init hook
-├── api/routes.py              # POST /hackrx/run, request validation, rate limit
-├── utils/
-│   ├── auth.py                # Bearer auth (hmac.compare_digest)
-│   ├── downloader.py          # SSRF-hardened download + size/content checks
-│   ├── url_guard.py           # Pure URL/IP validation rules
-│   ├── storage_codec.py       # FAISS byte serialization + JSON metadata codec
-│   ├── db_utils.py            # PostgreSQL connection, schema, document CRUD
-│   ├── file_store.py          # Save/load index + metadata
-│   ├── parser.py              # PDF/DOCX/EML parsing + content-hash cache
-│   ├── chunker.py             # Sentence chunking with overlap
-│   ├── embedder.py            # Gemini embeddings (lazy SDK import)
-│   ├── gemini_llm.py          # Gemini answer generation + JSON cleanup
-│   ├── searcher.py            # FAISS search, sentinel-safe selection, reranking
-│   ├── rate_limit.py          # Sliding-window limiter
-│   └── utils.py               # SHA-256 file hash
-├── tests/                     # pytest suite (179 tests)
-├── requirements.txt           # Runtime + test pins (UTF-8)
-├── requirements-dev.txt       # Test-only pins
-├── pytest.ini
-├── .env.example
-├── Procfile
-└── .github/workflows/ci.yml
+|-- main.py                    # App factory, lifespan DB init, GET/HEAD /, local entry point
+|-- api/routes.py              # POST /hackrx/run, request schema, cache/index/answer flow
+|-- utils/
+|   |-- auth.py                # Bearer verification + normalized token fingerprint
+|   |-- rate_limit.py          # In-process sliding-window limiter
+|   |-- downloader.py          # Safe download, redirects, size limit, magic-byte checks
+|   |-- url_guard.py           # URL and public-IP validation rules
+|   |-- parser.py              # PDF/DOCX/EML extraction + parsed-text cache
+|   |-- chunker.py             # Sentence-aware overlapping chunking
+|   |-- embedder.py            # Gemini embeddings (concurrent)
+|   |-- searcher.py            # FAISS search, result selection, optional reranking
+|   |-- gemini_llm.py          # Prompt construction + Gemini answer generation
+|   |-- storage_codec.py       # FAISS byte serialization + JSON metadata codec
+|   |-- db_utils.py            # Connection, schema creation, document lookup
+|   |-- file_store.py          # Upsert and load index + metadata
+|   `-- utils.py               # SHA-256 file hash
+|-- tests/                     # pytest suite (10 files)
+|-- .env.example               # Configuration template (no real values)
+|-- .github/workflows/ci.yml   # Compile check + pytest with PostgreSQL 16
+|-- requirements.txt           # Pinned runtime and test dependencies
+|-- requirements-dev.txt       # Test-only pins (also present in requirements.txt)
+|-- Procfile                   # Process definition for platforms that use one
+|-- LICENSE                    # MIT
+`-- README.md
 ```
 
----
+## Setup
 
-## 🛠️ Setup
-
-### 1. Clone and create a virtual environment
+Requirements: **Python 3.11+** and **PostgreSQL**. The test suite is verified on Python 3.11 with PostgreSQL 18 locally and PostgreSQL 16 in CI.
 
 ```bash
 git clone https://github.com/Gautamo1/HackRx6.0.git
 cd HackRx6.0
+
 python -m venv venv
-# Windows: venv\Scripts\activate
+# Windows:
+venv\Scripts\activate
+# macOS / Linux:
 source venv/bin/activate
-```
 
-### 2. Install dependencies
-
-```bash
 pip install -r requirements.txt
 ```
 
-The core pins (FastAPI, Uvicorn, Pydantic, psycopg2-binary, NumPy, faiss-cpu, google-generativeai, requests, pdfplumber, mammoth, pytest, httpx) were installed and tested locally on Python 3.11 / Windows.
+`requirements.txt` contains the pinned runtime dependencies and the test tools (`pytest`, `httpx`). `requirements-dev.txt` lists only the test pins for workflows that install runtime and test dependencies separately.
 
-`requirements.txt` was previously an unpinned UTF-16LE package list; it is now UTF-8 with pinned direct dependencies. **CrossEncoder reranking is optional**: install `sentence-transformers` separately if you want it (pulls PyTorch; not verified in Phase 2). Without it, search returns FAISS-score order.
+Copy `.env.example` to `.env` and fill in real values:
 
-### 3. Configure environment variables
-
-Copy `.env.example` to `.env` (gitignored) and fill in real values:
+```bash
+cp .env.example .env
+```
 
 ```ini
 GEMINI_API_KEY=your_gemini_api_key
@@ -99,56 +119,73 @@ API_TOKEN=replace_with_a_long_random_token
 DATABASE_URL=postgresql://user:password@host:5432/dbname
 ```
 
-- `API_TOKEN` is the raw token; clients send `Authorization: Bearer <API_TOKEN>` (do **not** prefix the env value with `Bearer`).
-- `DATABASE_URL` takes precedence; otherwise `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` are used.
-- Optional settings: `GEMINI_MODEL`, `GEMINI_EMBED_MODEL`, `RATE_LIMIT_MAX_REQUESTS` (default 10), `RATE_LIMIT_WINDOW_SECONDS` (default 60), `MAX_DOWNLOAD_BYTES` (default 25 MiB), `ALLOWED_DOWNLOAD_HOSTS` (comma-separated allowlist), `TMP_DIR`, `PARSER_CACHE_DIR`, `SKIP_DB_INIT=1` (skip startup schema creation for tests/schema-managed deployments).
+The `documents` table is created during application startup when it does not already exist. Skip that step with `SKIP_DB_INIT=1` only if the table is managed elsewhere or a test does not need it.
 
-### 4. Database
-
-On normal startup the app creates the `documents` table if it does not exist (no longer at import time). Set `SKIP_DB_INIT=1` only when the table already exists or for unit tests.
-
----
-
-## ▶️ Running Locally
+Run the API:
 
 ```bash
 uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-If the database is unreachable at startup, the app fails during startup with the connection error. `GET /` and `HEAD /` are unauthenticated status endpoints; everything under `/hackrx` requires the bearer token.
+`GET /` returns a JSON status message and `HEAD /` returns `200`; both are unauthenticated. The main endpoint is `POST /hackrx/run`. `python main.py` starts Uvicorn on `HOST` (default `0.0.0.0`) and `PORT` (default `8080`); the `Procfile` uses `${PORT}`.
 
----
+## Configuration
 
-## 🔐 Authentication
+| Variable | Default | Purpose |
+|---|---|---|
+| `GEMINI_API_KEY` | none | Required at use time for embeddings and answer generation. Missing key returns `503`. |
+| `API_TOKEN` | none | Required shared Bearer token. Missing/blank value returns `503`; clients send `Authorization: Bearer <API_TOKEN>`. |
+| `DATABASE_URL` | none | PostgreSQL connection string. Takes precedence over the `DB_*` variables. |
+| `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` | `localhost`, `5432`, none, none, none | Component connection settings used when `DATABASE_URL` is not set. |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Answer model name. |
+| `GEMINI_EMBED_MODEL` | `models/embedding-001` | Embedding model name. |
+| `RATE_LIMIT_MAX_REQUESTS` | `10` | Allowed requests per token per window. Read when the app imports. |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding-window length in seconds. Read when the app imports. |
+| `MAX_DOWNLOAD_BYTES` | `26214400` (25 MiB) | Maximum document size, checked from `Content-Length` and while streaming. |
+| `ALLOWED_DOWNLOAD_HOSTS` | unset | Optional comma-separated host allowlist (exact host or subdomain). |
+| `TMP_DIR` | `tmp` | Directory for downloaded documents. |
+| `PARSER_CACHE_DIR` | `cache` | Directory for SHA-256-keyed extracted text caches. |
+| `SKIP_DB_INIT` | unset | `1`, `true`, or `yes` skips table creation in the startup lifespan. |
+| `HOST`, `PORT` | `0.0.0.0`, `8080` | Bind settings used only by `python main.py`. |
 
-All `/hackrx/*` endpoints require a Bearer token matching the server's `API_TOKEN`:
+Configuration is read from the process environment or a local `.env` file. No credentials are hardcoded in the repository.
 
-```http
-Authorization: Bearer <your_token>
+## Database schema
+
+```sql
+CREATE TABLE IF NOT EXISTS documents (
+    doc_hash TEXT PRIMARY KEY,
+    source_url TEXT,
+    faiss_index BYTEA,
+    metadata JSONB,
+    uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 ```
 
-- Missing/wrong token → `401` with `WWW-Authenticate: Bearer`.
-- Server `API_TOKEN` unset/blank → `503` (fail closed, never unauthenticated).
-- Token comparison uses `hmac.compare_digest`.
-- **The token is required** (the old README called it "optional" while the code required it at import time).
+- `doc_hash` is the SHA-256 of the downloaded file bytes.
+- `faiss_index` is produced by `faiss.serialize_index` and read by `faiss.deserialize_index`.
+- `metadata` is a JSON array of extracted text chunks in the same order as the vectors in the FAISS index.
+- New content is inserted with `ON CONFLICT DO NOTHING`; a cache hit keeps the stored row, so its original `source_url` remains even if the document was requested from a different URL.
 
----
+## API
 
-## 🔍 API: `POST /hackrx/run`
+### `POST /hackrx/run`
 
-Request body:
+Requires `Authorization: Bearer <API_TOKEN>`.
 
 ```json
 {
-  "documents": "https://example.com/document.pdf",
+  "documents": "https://example.com/policy.pdf",
   "questions": [
     "What is the grace period?",
-    "What is the waiting period for PED?"
+    "What is the waiting period for a pre-existing condition?"
   ]
 }
 ```
 
-Validation: `documents` must be a non-blank URL ≤ 4096 chars; `questions` must contain 1–50 non-blank strings (entries are trimmed).
+- `documents` is a non-blank URL of at most 4096 characters (trimmed).
+- `questions` is a list of 1-50 non-blank strings (trimmed).
+- One document is processed per request.
 
 Response:
 
@@ -156,118 +193,140 @@ Response:
 {
   "answers": [
     "The grace period is 30 days.",
-    "PED waiting period is 4 years."
+    "The waiting period is 4 years."
   ]
 }
 ```
 
-### Status codes and errors
+### Status codes
 
 | Status | When |
 |---|---|
-| `200` | Answers returned |
-| `401` | Missing/invalid bearer token |
-| `422` | Invalid request body, blocked/unsafe document URL, download failure, unsupported/HTML/oversized document, empty extracted text, or a legacy pickle-encoded DB row (re-ingest required) |
-| `429` | Per-token rate limit exceeded; response includes `Retry-After` seconds |
-| `503` | `GEMINI_API_KEY` not configured, or `API_TOKEN` not configured on the server |
+| `200` | Answers returned. |
+| `401` | Missing, malformed, or incorrect Bearer token; includes `WWW-Authenticate: Bearer`. |
+| `422` | Invalid request body, blocked or unsafe URL, download failure, unsupported/oversized/HTML document, no extractable text, or a legacy/corrupt stored index that must be re-ingested. |
+| `429` | Per-token rate limit exceeded; includes `Retry-After` in seconds. |
+| `503` | `API_TOKEN` or `GEMINI_API_KEY` is not configured on the server. |
 
-### Sample request
+### Example request
 
 ```bash
 curl -X POST http://127.0.0.1:8000/hackrx/run \
   -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "documents": "https://example.com/sample.pdf",
+    "documents": "https://example.com/policy.pdf",
     "questions": [
-      "Does this policy cover maternity?",
-      "What is the waiting period for cataract?"
+      "What is the grace period?",
+      "What is the waiting period for a pre-existing condition?"
     ]
   }'
 ```
 
----
+## Authentication and request validation
 
-## 🧪 Testing
+- Every `/hackrx/run` request passes through `verify_token`. `API_TOKEN` is read from the environment at request time.
+- If `API_TOKEN` is unset or blank, requests fail closed with `503`.
+- Missing or wrong credentials return `401`; comparison uses `hmac.compare_digest`.
+- There are no user accounts, roles, sessions, or per-document permissions. One shared token protects the endpoint.
+- Pydantic validates and trims the request. URL safety is re-checked independently by the downloader before any network request.
+
+## Security and privacy notes
+
+### Download and URL safety
+
+`utils/url_guard.py` and `utils/downloader.py` enforce:
+
+- `http` and `https` only, no embedded credentials, no control characters, valid port, and URL length at most 4096.
+- Every resolved IPv4/IPv6 address must be globally routable. Loopback, RFC1918, link-local/cloud metadata, CGNAT, multicast, reserved, unspecified, and IPv4-mapped private addresses are rejected.
+- Redirects are followed manually, up to 5 hops, and the URL rules are applied again on every hop.
+- Optional host allowlisting via `ALLOWED_DOWNLOAD_HOSTS` (exact host or subdomain).
+- A 25 MiB default size cap, checked against `Content-Length` and while streaming.
+- Random server-side temporary filenames, not names derived from the URL.
+- HTML rejection and magic-byte sniffing: a `%PDF-` header, a readable DOCX ZIP containing `word/document.xml`, or RFC 822-style email headers. A suffix or `Content-Type` alone is not trusted.
+- User-facing errors do not include signed URL query strings or internal exception details.
+
+**Residual risk:** DNS is resolved immediately before each request, so a hostile resolver could rebind between validation and the actual connection. Use `ALLOWED_DOWNLOAD_HOSTS` and network-level egress filtering where that matters.
+
+### Stored data
+
+- FAISS indexes use `faiss.serialize_index` / `faiss.deserialize_index`; chunk metadata uses JSON. Legacy pickle-formatted payloads are detected and rejected rather than unpickled.
+- Document URLs, extracted chunks, and indexes are stored in PostgreSQL in plaintext. Protect database access and backups. There is no delete or cache-invalidation endpoint.
+
+### Rate limiting and authentication
+
+- The limiter is a per-token sliding window (default 10 requests per 60 seconds). Buckets are keyed by a SHA-256 fingerprint of the normalized Bearer credential, so case or whitespace variants of the same token share a bucket.
+- Excess requests are rejected immediately with `429` and `Retry-After`; no request sleeps for a cooldown.
+- The limiter is process-local: it resets on restart and is not shared between workers or instances.
+
+### Data sent to third parties
+
+- When configured, document chunks and questions are sent to Google Gemini for embeddings and answer generation. Do not process confidential material without approval.
+- Retrieved text is inserted into the LLM prompt. Prompt injection from untrusted documents is **not** mitigated.
+- There is no CORS middleware, file-upload endpoint, user account system, or per-document access control.
+
+## Testing
 
 ```bash
-pip install -r requirements.txt
+# Unit + API tests (PostgreSQL integration tests are skipped)
+python -m pytest
+
+# Full suite with a disposable, test-marked PostgreSQL database
+# PowerShell:
+$env:TEST_DATABASE_URL = "postgresql://postgres@127.0.0.1:5432/hackrx_test"
+$env:SKIP_DB_INIT = "1"
 python -m pytest
 ```
 
-Local result (Python 3.11, Windows): **179 passed in ~4 s** with `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55432/hackrx_test` pointing at a local PostgreSQL 18 test database (`SKIP_DB_INIT=1` for the scratch schema). Without `TEST_DATABASE_URL`: **173 passed, 6 skipped**. The DB integration tests enforce that the target database name contains a test marker (for example `hackrx_test`) before running.
+The integration tests refuse to run unless the database name contains a test marker such as `test`, `_test`, or `-test`. Point `TEST_DATABASE_URL` only at a disposable database.
 
-| Area | Test file(s) | What is covered |
+Local result on 26 December 2026 (Python 3.11.9, PostgreSQL 18):
+
+| Run | Result |
+|---|---|
+| With `TEST_DATABASE_URL` | **179 passed**, 1 third-party deprecation warning, in 6.83 s |
+| Without `TEST_DATABASE_URL` | **173 passed, 6 skipped**, 1 third-party deprecation warning, in 3.00 s |
+
+| Area | Test file | Coverage |
 |---|---|---|
-| URL validation | `tests/test_url_guard.py` | Public-IP checks (private/loopback/link-local/metadata/CGNAT/IPv4-mapped), scheme/credential/control-char rejection, per-hop resolution, allowlist exact+subdomain |
-| Downloader | `tests/test_downloader.py` | Redirect validation on every hop, private redirect blocked, redirect cap, size cap via Content-Length and streaming, HTML rejection, magic-byte validation of PDF/DOCX/EML content (spoofed suffix/Content-Type and fake zips rejected), random temp names, error wrapping (HTTP layer faked, no network) |
-| Storage codec | `tests/test_storage_codec.py` | FAISS serialize/deserialize roundtrip, legacy pickle protocols 0–5 mapped to re-ingest ValueError without unpickling, invalid payload handling, JSON metadata roundtrip |
-| PostgreSQL + FAISS | `tests/test_db_storage.py` | Real DB roundtrips through `insert_document`, `get_document_by_hash`, `save/load_faiss_index...`, upsert, legacy pickle row rejected without unpickling, guard requires a test-marked disposable DB name (skipped if `TEST_DATABASE_URL` unset) |
-| Test DB guard | `tests/test_db_guard.py` | Accepts postgres URLs whose database name has a test marker (`test`/`_test`/`-test`), rejects unmarked/prod-looking names and non-Postgres URLs |
-| Auth | `tests/test_auth.py` | 503 when unconfigured, 401 missing/wrong token/scheme, constant-time compare call, env read at request time, normalized bearer fingerprint equivalence for rate-limit keys |
-| Rate limit | `tests/test_rate_limit.py` | Sliding window, retry-after math, key isolation, stale bucket sweep, env parsing/fallbacks |
-| API routes | `tests/test_routes.py` | Cache-miss index build+save, cache-hit path, error mapping (download/config/legacy/corrupt), 429 with `Retry-After` and no blocking sleep, normalized bearer token limits across header casing/whitespace variants, request validation, app import does not touch DB |
-| Search | `tests/test_searcher.py` | FAISS `-1` sentinel/out-of-range indices skipped (regression for negative indexing bug), real FAISS search with `top_k > ntotal`, rerank order/fallback |
-| Utilities | `tests/test_utils.py` | Chunker overlap/validation, EML parsing+cache, SHA-256 hash, Gemini JSON cleanup/prompt/answer with fake SDK, embeddings with fake SDK, no hardcoded user paths/pickle in source |
+| URL validation | `tests/test_url_guard.py` | Private/loopback/link-local/metadata/CGNAT/IPv4-mapped blocking, scheme/credential/control-character rejection, allowlist matching |
+| Downloader | `tests/test_downloader.py` | Per-hop redirect checks, redirect cap, size caps, HTML rejection, magic-byte checks, random temp names, faked HTTP layer |
+| Storage codec | `tests/test_storage_codec.py` | FAISS round-trip, legacy pickle rejection without unpickling, corrupt payloads, JSON metadata |
+| PostgreSQL + FAISS | `tests/test_db_storage.py` | Real database round-trips for index/metadata save and load, upsert, legacy payload rejection, test-database guard |
+| Test database guard | `tests/test_db_guard.py` | Accepts test-marked database names; rejects unmarked names and non-PostgreSQL URLs |
+| Authentication | `tests/test_auth.py` | `503` when unconfigured, `401` paths, constant-time comparison, request-time key reads, token fingerprinting |
+| Rate limiting | `tests/test_rate_limit.py` | Sliding window, retry-after calculation, key isolation, stale bucket cleanup, environment parsing |
+| API routes | `tests/test_routes.py` | Cache-miss and cache-hit paths, error mapping, `429` with `Retry-After`, request validation, import without database side effects |
+| Search | `tests/test_searcher.py` | Invalid FAISS indices skipped, top-k larger than index, optional rerank order and fallback |
+| Utilities and Gemini | `tests/test_utils.py` | Chunking, EML parsing/cache, hashing, JSON cleanup, prompt/answer helpers and embeddings with a fake SDK |
 
-**Not verified in Phase 2:** real Gemini API calls (embedding + answer quality), live Serper/internet downloads, PDF/DOCX parsing on real documents (libraries installed; EML tested), CrossEncoder reranking, Railway deployment, CI run on GitHub (workflow added, not executed on GitHub since nothing was pushed).
+CI (`.github/workflows/ci.yml`) runs on Python 3.11 with a PostgreSQL 16 service, installs `requirements.txt`, byte-compiles `main.py`, `api`, `utils`, and `tests`, and runs `python -m pytest`. The workflow passed on `main` on 24 December 2026.
 
-CI (`.github/workflows/ci.yml`) runs on Python 3.11 with a PostgreSQL 16 service, installs `requirements.txt`, byte-compiles, and runs pytest.
+**Not verified by this snapshot:** live Gemini embedding/answer quality, real remote downloads, PDF/DOCX extraction on real-world files, optional CrossEncoder reranking, and any deployed instance. Tests mock the network and the Gemini SDK.
 
----
+## Limitations
 
-## 🔐 Security & Privacy Notes
+- **In-process rate limiter:** resets on restart and does not coordinate across workers or instances.
+- **Download before cache lookup:** the document is always downloaded before its hash is known. On a cache hit, the stored index is reused and the original `source_url` remains in the database even if the new URL differs.
+- **No OCR:** scanned or image-only PDFs yield no text and return `422`.
+- **No structured citations:** the response is only `{"answers": [...]}`; supporting chunks are not returned to the client.
+- **Retrieval tuning:** FAISS returns the top 5 candidates, optional reranking caps the result at 3 chunks, and only the first 2 are placed in the prompt. Query and document text both use the Gemini `retrieval_document` task type, and no retrieval-quality benchmark is included.
+- **Partial error handling:** database failures and non-configuration Gemini errors are not mapped to user-facing status codes; they surface as server errors.
+- **Local files accumulate:** downloaded documents in `tmp/` and parsed-text caches in `cache/` are not cleaned automatically.
+- **Legacy rows are unreadable:** documents stored with the old pickle encoding must be deleted and re-ingested.
+- **Optional reranker not covered:** CrossEncoder is an optional dependency, is not installed by default, and is not exercised against a real model.
+- **No maintained deployment:** the repository contains a `Procfile`, but no live URL is claimed or maintained here.
+- **Model quality not evaluated:** default model names are current code defaults, not a guarantee of availability or answer quality.
 
-### Fixed in Phase 2 / Phase 3 follow-up
+## License
 
-1. **Unsafe `pickle` deserialization removed.** Indexes are stored with `faiss.serialize_index` and loaded with `faiss.deserialize_index`; chunk metadata is JSON. Legacy pickle protocols 2–5 are rejected before deserialization by their header, protocols 0–1 fail FAISS parsing, and all malformed/non-FAISS payloads map to a clean `ValueError` ("re-ingest") instead of a 500.
-2. **SSRF-hardened downloader.** `utils/downloader.py` + `utils/url_guard.py` enforce:
-   - `http`/`https` only, no embedded credentials, no control characters, max URL length 4096;
-   - hostname must resolve (every A/AAAA answer) to a globally routable unicast IP; loopback, RFC1918, link-local/metadata `169.254.169.254`, CGNAT, multicast, reserved, unspecified and IPv4-mapped private addresses are blocked;
-   - validation is repeated on **every redirect hop** with redirects handled manually (`MAX_REDIRECTS = 5`);
-   - optional `ALLOWED_DOWNLOAD_HOSTS` allowlist (exact or subdomain);
-   - `MAX_DOWNLOAD_BYTES` cap enforced both from `Content-Length` and while streaming (default 25 MiB);
-   - random server-side temp filename (never derived from the URL path), HTML error page rejection, magic-byte content validation (PDF `%PDF-` header, a real DOCX zip containing `word/document.xml`, or RFC 822-style EML headers; URL suffix and `Content-Type` are never trusted alone), and partial files removed on failure;
-   - error messages to clients do not include signed URL query strings or internal exception details.
-   - **Residual risk:** DNS is resolved immediately before each request, so a hostile resolver could rebind between validation and connect. Use `ALLOWED_DOWNLOAD_HOSTS` and egress filtering where that matters.
-3. **No import-time side effects or secrets.** Removing the hardcoded developer-machine `.env` path; env vars are read from the process/.env only. `init_db()` runs in the FastAPI lifespan (not at import). The app imports without `GEMINI_API_KEY`; missing keys produce `503`/configuration errors at use time.
-4. **Blocking cooldown removed.** The global 30-second cooldown that slept inside requests (and padded short requests to 30 seconds) is replaced with a per-token in-process sliding-window limiter returning `429` + `Retry-After`. Buckets key on a SHA-256 fingerprint of normalized bearer credentials, so scheme casing/whitespace variants cannot bypass the limit. It is process-local (not shared across multiple workers/instances); use a shared store/reverse-proxy limit for multi-instance deployments.
-5. **Constant-time bearer comparison** via `hmac.compare_digest`; missing server token returns `503`.
-6. **FAISS sentinel bug fixed.** Search now requires `0 <= idx < len(chunks)`, so FAISS's `-1` result can no longer select the last chunk via Python negative indexing.
-7. **Runtime artifacts untracked.** `tmp/policy.pdf` and `cache/*.txt` (downloaded file and parser cache) were removed from git tracking and are gitignored.
+MIT. See [LICENSE](LICENSE).
 
-### 📌 Credential history (owner action required)
+## Author
 
-- Commit `3268af5` ("Remove hardcoded credentials") removed secrets from the current tree, but the earlier commit `44a9cc0` and its ancestors still contain them in git history (a Bearer token in old test code and a default database password in old `db_utils.py` code). This document does **not** reproduce those values.
-- **Treat those historical credentials as compromised:** rotate/revoke the token and any database password that was ever committed. Never reuse them.
-- Before making the repository public (or pushing this branch), purge them from history with `git filter-repo` (or BFG) and force-push only after coordinating with collaborators/forks, or publish a fresh clean repository. Rewriting history cannot revoke already-leaked secrets — rotation is mandatory.
-- Also note: the old README's sample `curl` contained a literal-looking token placeholder; it was removed from the current README.
+**Gautam Kumar**
 
-### Other privacy notes
-
-- Document URLs, document text/chunks, and questions are sent to Google Gemini (embeddings + answers) when configured. Do not process confidential documents without approval.
-- Retrieved document text is inserted into the LLM prompt; prompt-injection from untrusted documents is not mitigated.
-- The database stores document chunks and source URLs in plaintext; protect DB access and backups accordingly.
-- No CORS middleware, no upload endpoint, no user accounts, no per-document ACLs. Deploy behind an API gateway/TLS terminator with network restrictions on PostgreSQL.
-
----
-
-## ⚠️ Limitations
-
-- **In-process rate limiter:** resets on restart and does not coordinate across workers/instances.
-- **Document cache keyed by SHA-256 of content:** a document is downloaded before its hash is computed; the same content at a different URL reuses the stored index/source URL (original `source_url` is kept on cache hit).
-- **No OCR:** scanned/image-only PDFs yield no text → `422`.
-- **No structured citations** in answers: the response is `{"answers": [...]}` per the HackRx format; evidence chunks are not returned to the client.
-- **Reranking caps returned context at 3 chunks**; only the first 2 chunks are placed in the prompt (existing behavior).
-- **Old pickle-encoded rows** in an existing production database are intentionally unreadable; drop/re-ingest those documents.
-- **Deployment:** the original README claimed a Railway deployment; that deployment was not re-verified and is not maintained by this branch. `Procfile` remains as a starting point.
-- **ML/API quality** (Gemini model behavior, embedding quality, PDF/DOCX extraction on real files) was not evaluated in Phase 2.
-- No license file is present (owner decision).
-
----
-
-## 🙋 About
-
-- **Name:** Gautam
-- **Email:** kumargautam802108@gmail.com
-- **GitHub:** [github.com/Gautamo1](https://github.com/Gautamo1)
+- Portfolio: [gautamo1.github.io](https://gautamo1.github.io)
+- GitHub: [github.com/Gautamo1](https://github.com/Gautamo1)
+- LinkedIn: [linkedin.com/in/dev-gautamkumar](https://linkedin.com/in/dev-gautamkumar)
+- Email: [kumargautam802108@gmail.com](mailto:kumargautam802108@gmail.com)
